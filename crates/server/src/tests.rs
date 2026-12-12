@@ -1023,7 +1023,8 @@ async fn exercise_reads_signals(app: &App, admin: &Session, friend: &Session, up
         .0,
         StatusCode::NOT_FOUND
     );
-    let history = read_json(app, "/v1/items/i123/history?range=30d", admin).await;
+    // The synthetic fixture has fixed timestamps. Verify retention across scan gaps.
+    let history = read_json(app, "/v1/items/i123/history?range=all", admin).await;
     assert_eq!(history["points"].as_array().unwrap().len(), 2);
     assert_eq!(history["yesterday"]["timezone"], "Europe/Paris");
     assert_eq!(
