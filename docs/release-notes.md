@@ -1,13 +1,9 @@
-# Nauctions 0.6.3
+# Nauctions 0.6.4
 
-Windows x64 Companion and Nauctions AHDB 0.6.0-nauctions.5 for CAMWOW EU4 Realm 3 PvE, Horde.
+The Companion and the in-game graph now show older prices after a scan gap.
 
-- Browse and sort large markets across multiple pages.
-- Refresh market status when the Companion regains focus and while it is open.
-- Show recipe costs in the profession list and on the selected recipe output.
-- Guard comparison tooltips against missing item methods.
-- Batch the server writes for auction listings and item observations.
+- The item chart expands the time range when there are no prices in the last 24 hours. You can still select a shorter range.
+- Daily summaries fill days without individual scan prices. The chart identifies these summaries and shows average quantities.
+- Stale prices have a last known label. The freshness limits for forecasts and trading signals stay the same.
 
 Open Settings > App updates to install the signed Companion update. Close WoW before installing the bundled addon.
-
-Auction prices and crafting costs are estimates. Partial or stale snapshots can limit depth and forecasts.

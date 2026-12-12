@@ -11,9 +11,40 @@ from lupa.lua51 import LuaRuntime
 
 
 class AddonTests(unittest.TestCase):
+    def test_graph_expands_only_for_the_open_item(self):
+        lua = LuaRuntime()
+        lua.execute("""
+          ADB = {sv={graph={range=1}}, house="Horde"}
+          function GetServerTime() return 200 * 86400 end
+          function ADB:LastPrice() return true end
+          function ADB:RecentHistory(id) return id == 1 and {{GetServerTime()}} or {} end
+          function ADB:DailyHistory(id) return {{GetServerTime() - id * 86400}} end
+          function ADB:AskHistory() end
+          function ADB:LoadItems() end
+        """)
+        source = (ROOT / "addon/AuctionDB/Graph.lua").read_text(encoding="utf-8")
+        # Use the real open handler with a stub window and no rendering.
+        handler = source[source.index("function ADB:ShowItem"):source.index("local function redraw()")]
+        lua.execute("""
+          local DAY = 86400
+          local frame = {Show=function() end}
+          local function savedState() return ADB.sv.graph end
+          local function draw() end
+        """ + handler + """
+          ADB:ShowItem(29)
+          assert(frame.range == 2)
+          ADB:ShowItem(30)
+          assert(frame.range == 3)
+          ADB:ShowItem(1)
+          assert(frame.range == 1 and ADB.sv.graph.range == 1)
+          ADB.sv.graph.range = 2
+          ADB:ShowItem(60)
+          assert(frame.range == 3 and ADB.sv.graph.range == 2)
+        """)
+
     def test_unmodified_upstream_sources_match_pinned_git_blobs(self):
         manifest = json.loads((ROOT / "addon/AuctionDB/UPSTREAM.json").read_text())
-        changed = {"AuctionDB/AuctionDB.lua", "AuctionDB/AuctionDB.toc", "AuctionDB/Minimap.lua", "AuctionDB/Record.lua", "AuctionDB/Scan.lua"}
+        changed = {"AuctionDB/Graph.lua", "AuctionDB/AuctionDB.lua", "AuctionDB/AuctionDB.toc", "AuctionDB/Minimap.lua", "AuctionDB/Record.lua", "AuctionDB/Scan.lua"}
         for entry in manifest["upstreamFiles"]:
             if entry["path"] in changed:
                 continue

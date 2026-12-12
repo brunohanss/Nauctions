@@ -70,6 +70,7 @@
     "AuctionDB.lua enables full-scan retention by default for new installations.",
     "Minimap.lua and the TOC use a built-in game icon. Upstream binary icon assets are not bundled.",
     "NauctionsAuctionRecipes.lua adds auction browse, item-search, and full-scan recipe discovery with persistent unresolved items.",
+    "Graph.lua expands the initial range to show older prices after a scan gap.",
     "Record.lua leaves missing auction links unresolved and preserves the expected scan count.",
     "Scan.lua retains the API row count when replicate rows are unavailable.",
     "NauctionsForecasts.lua shows expiring offline forecasts based on live market history."

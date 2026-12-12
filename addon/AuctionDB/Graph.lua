@@ -489,7 +489,7 @@ end
 function ADB:ShowItem(itemID)
   if not frame then build() end
   frame.itemID = itemID
-  frame.range = frame.range or savedState().range or 2
+  frame.range = savedState().range or 2
   -- the open AH, else this character's faction's (another one only when neither we nor a trusted character have
   -- prices there)
   local house = self.house or self:PlayerHouse()
@@ -502,6 +502,16 @@ function ADB:ShowItem(itemID)
     end
   end
   frame.house = house
+  -- Expand only on open. Keep the saved preference for the next item.
+  if frame.range == 1 and #self:RecentHistory(itemID, house) == 0 then
+    frame.range = 2
+  end
+  if frame.range == 2 then
+    local daily = self:DailyHistory(itemID, house)
+    if #daily > 0 and math.floor(daily[#daily][1] / DAY) < math.floor(GetServerTime() / DAY) - 29 then
+      frame.range = 3
+    end
+  end
   if frame.itemID ~= frame.fromItem then frame.from, frame.fromItem = {}, itemID end
   self:AskHistory(itemID, {house}, true)
   frame:Show()

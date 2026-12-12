@@ -1,12 +1,14 @@
 import { forecastFresh } from './forecast-types';
 import { price, type Item, type Price } from "./api";
 
-export function observedPoints(points: Item[]): Item[] {
+export type ChartPoint = Pick<Item, 'observed_at' | 'min_buyout' | 'median_buyout' | 'total_units' | 'quality' | 'source_kind'>;
+
+export function observedPoints<T extends ChartPoint>(points: T[]): T[] {
   return points.filter(point => Number.isFinite(Date.parse(point.observed_at)))
     .sort((a, b) => Date.parse(a.observed_at) - Date.parse(b.observed_at));
 }
 
-export function canConnectObservations(previous: Item | undefined, current: Item, field: "min_buyout" | "median_buyout"): boolean {
+export function canConnectObservations(previous: ChartPoint | undefined, current: ChartPoint, field: "min_buyout" | "median_buyout"): boolean {
   if (!previous || !previous[field] || !current[field]) return false;
   const gap = Date.parse(current.observed_at) - Date.parse(previous.observed_at);
   return gap > 0;
