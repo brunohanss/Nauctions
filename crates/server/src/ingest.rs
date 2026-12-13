@@ -36,7 +36,7 @@ pub fn decrypt(key: &[u8; 32], data: &[u8]) -> anyhow::Result<Vec<u8>> {
 }
 pub async fn capabilities() -> Result<Json<Value>> {
     Ok(Json(
-        json!({"api_version":1,"max_upload_bytes":33554432,"max_file_size":33554432,"supported_formats":[6],"profession_export_schemas":[1],"server_time":chrono::Utc::now(),"compression":["identity"],"history_export_protocols":[2],"history_writes_enabled":false}),
+        json!({"api_version":1,"max_upload_bytes":134217728,"max_file_size":134217728,"supported_formats":[6],"profession_export_schemas":[1],"server_time":chrono::Utc::now(),"compression":["identity"],"history_export_protocols":[2],"history_writes_enabled":false}),
     ))
 }
 pub async fn heartbeat(
@@ -139,8 +139,8 @@ pub async fn upload(
             ),
         ));
     }
-    let pending:i64=sqlx::query_scalar("SELECT coalesce(sum(byte_count),0)::bigint FROM uploads WHERE device_id=$1 AND staged_bytes IS NOT NULL").bind(device).fetch_one(&mut *tx).await?;
-    if pending + bytes.len() as i64 > 256 * 1024 * 1024 {
+    let pending:i64=sqlx::query_scalar("SELECT coalesce(sum(byte_count),0)::bigint FROM uploads WHERE device_id=$1 AND status='received' AND staged_bytes IS NOT NULL").bind(device).fetch_one(&mut *tx).await?;
+    if pending + bytes.len() as i64 > 512 * 1024 * 1024 {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "staging_quota"));
     }
     let encrypted = encrypt(&a.config.staging_key, &bytes)

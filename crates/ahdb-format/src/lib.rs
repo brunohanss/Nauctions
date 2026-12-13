@@ -22,11 +22,11 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_bytes: 32 * 1024 * 1024,
+            max_bytes: 128 * 1024 * 1024,
             max_depth: 48,
             max_nodes: 1_000_000,
-            max_string_bytes: 24 * 1024 * 1024,
-            max_listings: 500_000,
+            max_string_bytes: 96 * 1024 * 1024,
+            max_listings: 5_000_000,
         }
     }
 }
@@ -315,6 +315,24 @@ pub fn parse(b: &[u8]) -> Result<ParsedFile> {
     parse_with_limits(b, Limits::default())
 }
 pub fn parse_with_limits(b: &[u8], limits: Limits) -> Result<ParsedFile> {
+    parse_file(b, limits, false, false)
+}
+
+/// Offline inspection only. Keep missing realm names empty. Never use for ingestion.
+pub fn local_snapshots(b: &[u8]) -> Result<(Vec<Scan>, Vec<ItemMetadata>)> {
+    let file = parse_file(b, Limits::default(), true, true)?;
+    Ok((file.scans, file.items))
+}
+/// The caller must verify the source and house before assigning an empty realm.
+pub fn parse_known_source(b: &[u8]) -> Result<ParsedFile> {
+    parse_file(b, Limits::default(), false, true)
+}
+fn parse_file(
+    b: &[u8],
+    limits: Limits,
+    local_only: bool,
+    known_source: bool,
+) -> Result<ParsedFile> {
     if b.len() > limits.max_bytes {
         return bad("file size limit");
     }
@@ -351,7 +369,7 @@ pub fn parse_with_limits(b: &[u8], limits: Limits) -> Result<ParsedFile> {
         .map(professions::decode)
         .transpose()?;
     let mut out = if let Some(v) = root {
-        decode(v.table()?, limits)?
+        decode(v.table()?, limits, local_only, known_source)?
     } else if professions.is_some() {
         ParsedFile::default()
     } else {
@@ -390,7 +408,12 @@ fn item_id(key: &str) -> Result<u64> {
     }
     Ok(n)
 }
-fn decode(sv: &BTreeMap<String, V>, l: Limits) -> Result<ParsedFile> {
+fn decode(
+    sv: &BTreeMap<String, V>,
+    l: Limits,
+    local_only: bool,
+    known_source: bool,
+) -> Result<ParsedFile> {
     let mut out = ParsedFile::default();
     if let Some(marker) = sv.get("nauctionsSync") {
         let m = marker.table()?;
@@ -436,7 +459,13 @@ fn decode(sv: &BTreeMap<String, V>, l: Limits) -> Result<ParsedFile> {
                 realm: get(t, "realm")?.string()?.into(),
                 house: get(t, "faction")?.string()?.into(),
             };
-            valid_market(&market)?;
+            if known_source && market.realm.is_empty() {
+                if !matches!(market.house.as_str(), "Alliance" | "Horde" | "Neutral") {
+                    return bad("invalid auction house");
+                }
+            } else {
+                valid_market(&market)?;
+            }
             let mut listings = Vec::new();
             let mut keys = std::collections::BTreeSet::new();
             for group in get(t, "data")?.string()?.split_whitespace() {
@@ -559,6 +588,9 @@ fn decode(sv: &BTreeMap<String, V>, l: Limits) -> Result<ParsedFile> {
             out.items.push(m)
         }
     }
+    if local_only {
+        return Ok(out);
+    }
     if let Some(houses) = sv.get("houses") {
         for (house, h) in houses.table()? {
             let t = h.table()?;
@@ -577,7 +609,8 @@ fn decode(sv: &BTreeMap<String, V>, l: Limits) -> Result<ParsedFile> {
                     for (key, v) in data.table()? {
                         let key = key.strip_prefix('\0').unwrap_or(key);
                         if number(key)? == 0 {
-                            return bad("zero history item id");
+                            // AHDB stores a market-wide count under key 0. It is not an item.
+                            continue;
                         }
                         for point in v.string()?.split_whitespace() {
                             records += 1;

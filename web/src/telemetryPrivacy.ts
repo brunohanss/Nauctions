@@ -7,11 +7,11 @@ export function safeProperties(input: Record<string, unknown>): Record<string, s
 }
 export function safeScreen(route: string): string {
   if (route.startsWith('/items/')) return 'item_detail';
-  return ['market', 'strategy', 'crafting', 'watchlist', 'settings'].find(p => route === `/${p}`) ?? 'other';
+  return ['market', 'trading', 'strategy', 'crafting', 'watchlist', 'settings'].find(p => route === `/${p}`) ?? 'other';
 }
 export function safeOperation(path: string): string {
   const segments = path.split('?')[0].split('/').filter(Boolean);
-  const allowed = ['auth', 'join', 'login', 'logout', 'accept-invite', 'me', 'markets', 'items', 'history', 'depth', 'forecast', 'forecasts', 'addon', 'opportunities', 'strategies', 'professions', 'recipe-items', 'recipes', 'quote', 'watchlists', 'alert-rules', 'alerts', 'devices', 'pair-code', 'admin', 'invites', 'members', 'sources'];
+  const allowed = ['auth', 'join', 'login', 'logout', 'accept-invite', 'me', 'markets', 'items', 'history', 'depth', 'forecast', 'forecasts', 'addon', 'opportunities', 'trading', 'strategies', 'professions', 'recipe-items', 'recipes', 'quote', 'watchlists', 'alert-rules', 'alerts', 'devices', 'pair-code', 'admin', 'invites', 'members', 'sources'];
   return segments.map(s => allowed.includes(s) ? s : 'id').slice(0, 5).join('/');
 }
 export function safeExceptionList(input: unknown): unknown[] {

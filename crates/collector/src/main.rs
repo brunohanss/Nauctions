@@ -82,6 +82,13 @@ enum Command {
         #[arg(long)]
         expected_current_sha256: String,
     },
+    /// Queue a reviewed backup for the only paired AHDB source. Never modify the save.
+    QueueRecovery {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        sha256: String,
+    },
     Status,
     /// List retained rejected payloads for review. No payload is changed.
     Rejections {
@@ -118,8 +125,8 @@ struct Receipt {
     status: String,
     error_code: Option<String>,
 }
-const MAX_FILE: u64 = 32 * 1024 * 1024;
-const QUOTA: i64 = 256 * 1024 * 1024;
+const MAX_FILE: u64 = 128 * 1024 * 1024;
+const QUOTA: i64 = 512 * 1024 * 1024;
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -193,7 +200,7 @@ fn bounded_read(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_FILE {
-        bail!("source exceeds 32 MiB limit");
+        bail!("source exceeds 128 MiB limit");
     }
     Ok(bytes)
 }
@@ -264,7 +271,8 @@ fn validate_server(server: &str, local: bool) -> Result<()> {
 }
 fn client() -> Result<Client> {
     Ok(Client::builder()
-        .timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(if cfg!(test) { 5 } else { 300 }))
         .redirect(reqwest::redirect::Policy::none())
         .build()?)
 }
@@ -778,6 +786,49 @@ fn run(cli: Cli) -> Result<()> {
             {
                 println!("Authentication paused. Pair again.");
             }
+        }
+        Command::QueueRecovery { input, sha256 } => {
+            let (config, _) = load_pairing(&db, &cli.data_dir)?;
+            let files = discover(&config.root)?;
+            let [path] = files.as_slice() else {
+                bail!("Recovery requires exactly one account source")
+            };
+            let source = hash(
+                path.strip_prefix(&config.root)?
+                    .to_string_lossy()
+                    .as_bytes(),
+            );
+            let bytes = stable_read(&input)?;
+            anyhow::ensure!(hash(&bytes) == sha256, "Recovery file checksum changed");
+            let parsed = ahdb_format::parse_known_source(&bytes)?;
+            anyhow::ensure!(
+                !parsed.scans.is_empty()
+                    && parsed.scans.iter().all(|s| (s.market.realm.is_empty()
+                        || s.market.realm == "CAMWOW EU4 Realm 3 PvE")
+                        && s.market.house == "Horde"),
+                "Wrong recovery market"
+            );
+            let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM queue WHERE source=? AND checksum=? AND state IN ('accepted','received','queued'))",params![source,sha256],|r|r.get(0))?;
+            if !exists {
+                let tx = db.transaction()?;
+                let used: i64 = tx.query_row(
+                    "SELECT coalesce(sum(length(payload)),0) FROM queue",
+                    [],
+                    |r| r.get(0),
+                )?;
+                anyhow::ensure!(used + bytes.len() as i64 <= QUOTA, "Recovery queue full");
+                tx.execute(
+                    "INSERT INTO queue(id,source,checksum,payload,created_at) VALUES(?,?,?,?,?)",
+                    params![Uuid::new_v4().to_string(), source, sha256, bytes, now()],
+                )?;
+                tx.commit()?;
+            }
+            println!(
+                "Recovery queued or already present. Scans {} recent {} daily {}",
+                parsed.scans.len(),
+                parsed.history.len(),
+                parsed.daily.len()
+            );
         }
         Command::Retry => {
             db.execute(

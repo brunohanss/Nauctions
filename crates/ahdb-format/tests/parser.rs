@@ -216,3 +216,26 @@ fn comma_amplification_is_rejected_with_bounded_listing_fields() {
     );
     assert!(parse(malformed.as_bytes()).is_err());
 }
+
+#[test]
+fn realm_less_scans_are_only_readable_offline() {
+    let save = std::str::from_utf8(SAMPLE)
+        .unwrap()
+        .replace("Synthetic Realm", "");
+    assert!(parse(save.as_bytes()).is_err());
+    let (scans, _) = local_snapshots(save.as_bytes()).unwrap();
+    assert_eq!(scans[0].market.realm, "");
+    assert_eq!(scans[0].listings.len(), 3);
+    assert!(local_snapshots(save.replace("Alliance", "invalid").as_bytes()).is_err());
+}
+
+#[test]
+fn known_source_retains_history_without_creating_item_zero() {
+    let save = std::str::from_utf8(SAMPLE)
+        .unwrap()
+        .replace("Synthetic Realm", "")
+        .replace("items = {", "items = { [0]=\"1793100000,0,0,55\",");
+    let parsed = parse_known_source(save.as_bytes()).unwrap();
+    assert!(parsed.scans[0].market.realm.is_empty());
+    assert_eq!(parsed.history.len(), 2);
+}

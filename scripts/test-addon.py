@@ -81,6 +81,18 @@ class AddonTests(unittest.TestCase):
           assert(ADB.sv.ah == nil)
         """)
 
+    def test_record_realm_fallback(self):
+        lua = self.record_client()
+        lua.execute("""
+            function GetRealmName() return '' end
+            function UnitFullName(unit) assert(unit=='player') return 'Player', 'Fallback' end
+            ADB:RecordScan({n=0})
+            assert(ADB.sv.ah[1].realm=='Fallback')
+            UnitFullName=nil
+            ADB:RecordScan({n=0})
+            assert(ADB.sv.ah[2].realm=='')
+        """)
+
     def test_unresolved_variant_never_falls_back_to_base_item(self):
         lua = self.record_client()
         lua.execute("""

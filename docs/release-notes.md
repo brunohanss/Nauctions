@@ -1,9 +1,16 @@
-# Nauctions 0.6.4
+# Nauctions 0.6.5
 
-The Companion and the in-game graph now show older prices after a scan gap.
+## Auction collection
 
-- The item chart expands the time range when there are no prices in the last 24 hours. You can still select a shorter range.
-- Daily summaries fill days without individual scan prices. The chart identifies these summaries and shows average quantities.
-- Stale prices have a last known label. The freshness limits for forecasts and trading signals stay the same.
+- The collector accepts larger saves and allows more time for uploads. It keeps rejected uploads for review.
+- The server handles larger scan histories in batches. It ignores the AHDB summary under item ID zero.
+- For CAMWOW EU4 Realm 3 PvE Horde, an empty realm can use the previous explicit realm from the same device and account source. A conflicting realm or house still fails validation.
+- The addon shows the recorded and expected auction counts. Wait for the recording message, then use `/reload` to save the scan. Check the latest scan time after upload.
 
-Open Settings > App updates to install the signed Companion update. Close WoW before installing the bundled addon.
+## Trading
+
+Open Trading to compare the two most recent auction scans. Filter by budget and competing listings. Check the expected cost and the assumed resale price before you trade. Partial and stale data are for review only. The estimates exclude lost deposits and assume every unit sells.
+
+## Installation
+
+Install the companion update. Close WoW before you replace the AuctionDB addon with the version in nauctions-ahdb.zip. Keep your SavedVariables files. The updater does not replace the addon.

@@ -17,6 +17,7 @@ use sqlx::{postgres::PgRow, Row};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+// Bound each database read, not the number of items in an auction scan.
 const ITEM_BATCH_SIZE: i64 = 2000;
 const BASELINE_BATCH_SIZE: usize = 100;
 const MAX_SAMPLES: i64 = 50000;
@@ -252,7 +253,8 @@ async fn latest(a: &App, market: Uuid, q: &str, exact: Option<&str>) -> Result<V
     let mut rows = Vec::new();
     let mut after = None;
     loop {
-        let batch = latest_batch(a, market, q, exact, after.as_deref(), now).await?;
+        let batch =
+            latest_batch(a, market, q, exact, after.as_deref(), now, exact.is_some()).await?;
         let done = batch.len() < ITEM_BATCH_SIZE as usize;
         after = batch.last().map(|row| row.item_key.clone());
         rows.extend(batch);
@@ -269,7 +271,9 @@ async fn latest_batch(
     exact: Option<&str>,
     after: Option<&str>,
     now: i64,
+    include_imported_history: bool,
 ) -> Result<Vec<Item>> {
+    // AHDB history combines variants by base ID. It is not an auction snapshot.
     let rs=sqlx::query(r#"
       WITH complete AS (
         SELECT * FROM scans WHERE market_id=$1 AND source_time<=to_timestamp($5) AND quality='complete' AND ((source_kind='demo') = $7)
@@ -278,6 +282,7 @@ async fn latest_batch(
         SELECT DISTINCT ON(o.item_key) o.*,s.source_time,s.received_at,s.id,s.source_kind,s.quality
         FROM item_observations o JOIN scans s ON s.id=o.scan_id JOIN items i ON i.item_key=o.item_key
         WHERE s.market_id=$1 AND ((s.source_kind='demo') = $7) AND s.source_time<=to_timestamp($5) AND ($3::text IS NULL OR i.item_key=$3) AND ($6::text IS NULL OR o.item_key>$6)
+          AND ($8 OR s.source_kind IN ('full_scan', 'demo'))
           AND (strpos(lower(i.name),lower($2))>0 OR strpos(lower(i.item_key),lower($2))>0)
         ORDER BY o.item_key,s.source_time DESC,s.received_at DESC,s.id DESC
       ), chosen AS (
@@ -289,7 +294,7 @@ async fn latest_batch(
       ) SELECT c.*,s.id,s.source_time,s.received_at,s.source_kind,s.quality,
         (SELECT count(DISTINCT device_id) FROM scan_sources WHERE scan_id=s.id) AS source_count
       FROM chosen c JOIN scans s ON s.id=c.chosen_id ORDER BY c.item_key
-    "#).bind(market).bind(q).bind(exact).bind(ITEM_BATCH_SIZE).bind(now as f64).bind(after).bind(a.config.is_demo()).fetch_all(&a.db).await?;
+    "#).bind(market).bind(q).bind(exact).bind(ITEM_BATCH_SIZE).bind(now as f64).bind(after).bind(a.config.is_demo()).bind(include_imported_history).fetch_all(&a.db).await?;
     rs.iter().map(|r| item_row(r, market, now)).collect()
 }
 
@@ -552,6 +557,7 @@ async fn listing(a: App, h: HeaderMap, f: Filters, opportunity: bool) -> Result<
             None,
             after.as_deref(),
             now,
+            watched.is_some(),
         )
         .await?;
         let done = rows.len() < ITEM_BATCH_SIZE as usize;
@@ -665,6 +671,10 @@ pub async fn items(
 ) -> Result<Json<Value>> {
     listing(a, h, f, false).await
 }
+#[path = "trading.rs"]
+mod trading;
+pub use trading::trading;
+
 pub async fn opportunities(
     State(a): State<App>,
     h: HeaderMap,

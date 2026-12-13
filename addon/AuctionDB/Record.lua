@@ -67,14 +67,20 @@ local function num(v) return (v and v > 0) and tostring(v) or "" end
 
 function ADB:RecordScan(e)
   local idb = itemDB(self.sv)
-  local byKey, keys = {}, {}
+  local byKey, keys, linkKeys, recorded = {}, {}, {}, 0
   for k = 1, e.n do
     -- A closing AH or an incomplete replicate row can omit the time band.
     -- Keep the expected count, but do not invent a valid auction from that row.
     local band = e.allTimeLeft[k]
     local validBand = type(band) == "number" and band >= 0 and band <= 3 and band == math.floor(band)
-    local key = validBand and e.link[k] and addItem(idb, e.link[k])
+    local link = e.link[k]
+    local key = validBand and link and linkKeys[link]
+    if validBand and link and key == nil then
+      key = addItem(idb, link)
+      linkKeys[link] = key or false
+    end
     if key then
+      recorded = recorded + 1
       local list = byKey[key]
       if not list then
         list = {}
@@ -91,8 +97,16 @@ function ADB:RecordScan(e)
   local data = table.concat(parts, " ")
   local ah = self.sv.ah or {}
   self.sv.ah = ah
+  local realm = GetRealmName()
+  if (not realm or realm == "") and UnitFullName then
+    local _, playerRealm = UnitFullName("player")
+    realm = playerRealm
+  end
+  if not realm or realm == "" then
+    self:Print("Realm unavailable. This scan is local only. Check the realm before you scan again.")
+  end
   ah[#ah + 1] = {
-    realm = GetRealmName(),
+    realm = realm or "",
     faction = self.scanHouseName,
     char = GetUnitName("player", true),
     ts = GetServerTime(),
@@ -111,8 +125,9 @@ function ADB:RecordScan(e)
     seen[f] = (seen[f] or 0) + 1
     if seen[f] > self.db.keepScans then table.remove(ah, i) end
   end
-  self:Print("recorded the full scan: %d auctions of %d items, %d KB (keeping the last %d per auction house)", e.n,
+  self:Print("recorded %d of %d auctions for %d item keys, %d KB (keeping the last %d per auction house)", recorded, e.expectedCount or e.n,
              #keys, math.floor(#data / 1024), self.db.keepScans)
+  self:Print("scan recorded in memory: use /reload to save it for the companion upload")
 end
 
 -- Some auctions have no link yet when the scan is read (their item info is still loading): fetch them again for up

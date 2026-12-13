@@ -464,3 +464,4 @@ mod adversarial_tests {
     }
 }
 pub mod crafting;
+pub mod trading;

@@ -120,7 +120,30 @@ async fn normalize_upload(
     bytes: Vec<u8>,
 ) -> anyhow::Result<()> {
     let data = ingest::decrypt(&a.config.staging_key, &bytes)?;
-    let parsed = tokio::task::spawn_blocking(move || ahdb_format::parse(&data)).await?;
+    // A blank realm is valid only for a previously identified source on this single-house server.
+    let known: bool = a.config.realm == "CAMWOW EU4 Realm 3 PvE"
+        && a.config.house == "Horde"
+        && sqlx::query_scalar(
+            "SELECT EXISTS (
+        SELECT 1 FROM uploads current_file JOIN uploads old ON old.device_id=current_file.device_id
+          AND old.source_file_id=current_file.source_file_id AND old.status='accepted'
+        JOIN scan_sources ss ON ss.upload_id=old.id JOIN scans s ON s.id=ss.scan_id
+        JOIN markets m ON m.id=s.market_id WHERE current_file.id=$1 AND s.source_kind='full_scan'
+          AND s.realm_explicit AND m.realm=$2 AND m.house=$3)",
+        )
+        .bind(upload)
+        .bind(&a.config.realm)
+        .bind(&a.config.house)
+        .fetch_one(&mut **tx)
+        .await?;
+    let parsed = tokio::task::spawn_blocking(move || {
+        if known {
+            ahdb_format::parse_known_source(&data)
+        } else {
+            ahdb_format::parse(&data)
+        }
+    })
+    .await?;
     let parsed = match parsed {
         Ok(p) => p,
         Err(e) => {
@@ -251,24 +274,40 @@ async fn normalize_upload(
     if let Some(p) = &parsed.professions {
         crate::crafting::store(tx, upload, p).await?;
     }
-    for m in &parsed.items {
-        let name = m
-            .link
-            .split("|h[")
-            .nth(1)
-            .and_then(|s| s.split("]|h").next())
-            .unwrap_or(&m.item_key);
-        sqlx::query("INSERT INTO items(item_key,base_item_id,name,metadata) VALUES($1,$2,$3,$4) ON CONFLICT(item_key) DO UPDATE SET name=excluded.name,metadata=excluded.metadata || jsonb_build_object('sell_price',COALESCE(NULLIF(excluded.metadata->'sell_price','null'::jsonb),items.metadata->'sell_price'),'tooltip_sell_price',items.metadata->'tooltip_sell_price')").bind(&m.item_key).bind(i64::try_from(m.base_item_id)?).bind(name).bind(serde_json::to_value(m)?).execute(&mut **tx).await?;
+    for chunk in parsed.items.chunks(500) {
+        let rows: Vec<_> = chunk
+            .iter()
+            .map(|m| {
+                let name = m
+                    .link
+                    .split("|h[")
+                    .nth(1)
+                    .and_then(|s| s.split("]|h").next())
+                    .unwrap_or(&m.item_key);
+                json!({"key":m.item_key,"base":m.base_item_id,"name":name,"meta":m})
+            })
+            .collect();
+        sqlx::query("INSERT INTO items(item_key,base_item_id,name,metadata)
+          SELECT key,base,name,meta FROM jsonb_to_recordset($1) AS x(key text,base bigint,name text,meta jsonb)
+          ON CONFLICT(item_key) DO UPDATE SET name=excluded.name,metadata=excluded.metadata ||
+          jsonb_build_object('sell_price',COALESCE(NULLIF(excluded.metadata->'sell_price','null'::jsonb),items.metadata->'sell_price'),'tooltip_sell_price',items.metadata->'tooltip_sell_price')")
+          .bind(json!(rows)).execute(&mut **tx).await?;
     }
-    for s in parsed.scans {
+    for mut s in parsed.scans {
+        let explicit = !s.market.realm.is_empty();
+        if !explicit {
+            anyhow::ensure!(known);
+            s.market.realm.clone_from(&a.config.realm);
+            s.fingerprint = s.canonical_fingerprint();
+        }
         let quality = match s.quality {
             ScanQuality::Partial => "partial",
             ScanQuality::Complete => "complete",
-            ScanQuality::Unknown if a.config.trust_scans => "complete",
+            ScanQuality::Unknown if explicit && a.config.trust_scans => "complete",
             ScanQuality::Unknown => "unknown",
         };
         let new = Uuid::new_v4();
-        let inserted=sqlx::query("INSERT INTO scans(id,market_id,fingerprint,source_time,format_version,quality,source_kind,realm_explicit) VALUES($1,$2,$3,$4,$5,$6,'full_scan',true) ON CONFLICT(market_id,fingerprint) DO NOTHING").bind(new).bind(market).bind(&s.fingerprint).bind(instant(s.observed_at)?).bind(s.format_version as i32).bind(quality).execute(&mut **tx).await?.rows_affected()>0;
+        let inserted=sqlx::query("INSERT INTO scans(id,market_id,fingerprint,source_time,format_version,quality,source_kind,realm_explicit) VALUES($1,$2,$3,$4,$5,$6,'full_scan',$7) ON CONFLICT(market_id,fingerprint) DO NOTHING").bind(new).bind(market).bind(&s.fingerprint).bind(instant(s.observed_at)?).bind(s.format_version as i32).bind(quality).bind(explicit).execute(&mut **tx).await?.rows_affected()>0;
         let id: Uuid =
             sqlx::query_scalar("SELECT id FROM scans WHERE market_id=$1 AND fingerprint=$2")
                 .bind(market)
@@ -324,39 +363,58 @@ async fn normalize_upload(
             .execute(&mut **tx)
             .await?;
     }
-    for p in parsed.history {
-        if synced(&p.market)
-            || p.item_key
-                .trim_start_matches('i')
-                .parse::<u64>()
-                .ok()
-                .is_some_and(|id| {
-                    exported_recent.contains(&crate::export::history_fingerprint(
-                        id,
-                        p.observed_at,
-                        p.min_unit_copper,
-                        p.median_unit_copper,
-                        p.quantity,
-                    ))
-                })
-        {
+    // One source file can contain tens of thousands of recent points.
+    for batch in parsed.history.chunks(1000) {
+        let mut points = Vec::new();
+        for p in batch {
+            if synced(&p.market)
+                || p.item_key
+                    .trim_start_matches('i')
+                    .parse::<u64>()
+                    .ok()
+                    .is_some_and(|id| {
+                        exported_recent.contains(&crate::export::history_fingerprint(
+                            id,
+                            p.observed_at,
+                            p.min_unit_copper,
+                            p.median_unit_copper,
+                            p.quantity,
+                        ))
+                    })
+            {
+                continue;
+            }
+            let fingerprint = crate::auth::hash(&format!(
+                "history-v1:{market}:{}",
+                serde_json::to_string(p)?
+            ));
+            points.push(
+                json!({"key":p.item_key,"fp":fingerprint,"id":Uuid::new_v4(),
+            "at_time":instant(p.observed_at)?,"explicit":!p.market.realm.is_empty(),
+            "minimum":p.min_unit_copper.and_then(|n|UnitPrice::new(n,1)),
+            "median":p.median_unit_copper.and_then(|n|UnitPrice::new(n,1)),
+            "units":i64::try_from(p.quantity)?}),
+            );
+        }
+        if points.is_empty() {
             continue;
         }
-        ensure_item(tx, &p.item_key).await?;
-        let fingerprint = crate::auth::hash(&format!(
-            "history-v1:{market}:{}",
-            serde_json::to_string(&p)?
-        ));
-        let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO scans(id,market_id,fingerprint,source_time,format_version,quality,source_kind,realm_explicit) VALUES($1,$2,$3,$4,0,'history','ahdb_history',$5) ON CONFLICT DO NOTHING").bind(id).bind(market).bind(&fingerprint).bind(instant(p.observed_at)?).bind(!p.market.realm.is_empty()).execute(&mut **tx).await?;
-        let id: Uuid =
-            sqlx::query_scalar("SELECT id FROM scans WHERE market_id=$1 AND fingerprint=$2")
-                .bind(market)
-                .bind(fingerprint)
-                .fetch_one(&mut **tx)
-                .await?;
-        provenance(tx, id, device, upload).await?;
-        sqlx::query("INSERT INTO item_observations(scan_id,item_key,min_buyout,median_buyout,total_units) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING").bind(id).bind(p.item_key).bind(p.min_unit_copper.and_then(|n|UnitPrice::new(n,1)).map(|p|json!(p))).bind(p.median_unit_copper.and_then(|n|UnitPrice::new(n,1)).map(|p|json!(p))).bind(i64::try_from(p.quantity)?).execute(&mut **tx).await?;
+        let rows = json!(points);
+        sqlx::query("INSERT INTO items(item_key,base_item_id,name)
+        SELECT key,key::bigint,key FROM jsonb_to_recordset($1) AS x(key text) ON CONFLICT DO NOTHING")
+        .bind(&rows).execute(&mut **tx).await?;
+        sqlx::query("INSERT INTO scans(id,market_id,fingerprint,source_time,format_version,quality,source_kind,realm_explicit)
+        SELECT id,$1,fp,at_time,0,'history','ahdb_history',explicit FROM jsonb_to_recordset($2)
+        AS x(id uuid,fp text,at_time timestamptz,explicit boolean) ON CONFLICT DO NOTHING")
+        .bind(market).bind(&rows).execute(&mut **tx).await?;
+        sqlx::query("WITH matched AS (
+        SELECT s.id,x.* FROM jsonb_to_recordset($2) AS x(fp text,key text,minimum jsonb,median jsonb,units bigint)
+        JOIN scans s ON s.market_id=$1 AND s.fingerprint=x.fp
+    ), sources AS (
+        INSERT INTO scan_sources(scan_id,device_id,upload_id) SELECT id,$3,$4 FROM matched ON CONFLICT DO NOTHING
+    ) INSERT INTO item_observations(scan_id,item_key,min_buyout,median_buyout,total_units)
+      SELECT id,key,minimum,median,units FROM matched ON CONFLICT DO NOTHING")
+      .bind(market).bind(&rows).bind(device).bind(upload).execute(&mut **tx).await?;
     }
     for p in parsed.daily {
         if synced(&p.market)
@@ -382,7 +440,7 @@ async fn normalize_upload(
         let fingerprint = crate::auth::hash(&serde_json::to_string(&value)?);
         sqlx::query("INSERT INTO historic_daily_imports(market_id,item_key,utc_day,source_identity,point,realm_explicit) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING").bind(market).bind(p.item_key).bind(p.utc_day).bind(fingerprint).bind(value).bind(!p.market.realm.is_empty()).execute(&mut **tx).await?;
     }
-    sqlx::query("UPDATE uploads SET status='accepted' WHERE id=$1")
+    sqlx::query("UPDATE uploads SET status='accepted',staged_bytes=NULL WHERE id=$1")
         .bind(upload)
         .execute(&mut **tx)
         .await?;
@@ -592,7 +650,7 @@ pub(crate) async fn deliver_to(a: &App, url: &str) -> anyhow::Result<bool> {
 pub async fn retention(a: &App) -> anyhow::Result<()> {
     let mut tx = a.db.begin().await?;
     sqlx::query("UPDATE uploads SET staged_bytes=NULL WHERE status<>'received' AND received_at<now()-interval '7 days'").execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM listings WHERE scan_id IN (SELECT id FROM scans WHERE source_kind<>'demo' AND source_time<now()-interval '30 days')").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM listings WHERE scan_id IN (SELECT id FROM scans WHERE source_kind<>'demo' AND greatest(source_time,received_at)<now()-interval '30 days')").execute(&mut *tx).await?;
     sqlx::query("DELETE FROM sessions WHERE expires_at<now()")
         .execute(&mut *tx)
         .await?;

@@ -174,7 +174,13 @@ pub fn router(app: App) -> Router {
         .route("/v1/collector/capabilities", get(ingest::capabilities))
         .route("/v1/collector/history", get(export::history))
         .route("/v1/collector/health", post(ingest::heartbeat))
-        .route("/v1/uploads", post(ingest::upload))
+        .route(
+            "/v1/uploads",
+            post(ingest::upload).layer(axum::middleware::from_fn_with_state(
+                app.clone(),
+                upload_guard,
+            )),
+        )
         .route("/v1/uploads/{id}", get(ingest::receipt))
         .route("/v1/markets", get(read::markets))
         .route("/v1/professions", get(crafting::professions))
@@ -192,6 +198,7 @@ pub fn router(app: App) -> Router {
         .route("/v1/forecasts/batch", post(forecast::batch))
         .route("/v1/forecasts/addon", post(forecast::addon))
         .route("/v1/opportunities", get(read::opportunities))
+        .route("/v1/trading", get(read::trading))
         .route("/v1/strategies", get(read::strategies))
         .route("/v1/watchlists", get(api::watchlists).post(api::watch_add))
         .route("/v1/watchlists/{key}", delete(api::watch_delete))
@@ -212,12 +219,27 @@ pub fn router(app: App) -> Router {
         )
         .route("/v1/admin/sources", get(api::sources))
         .fallback_service(ServeDir::new("web/dist").fallback(ServeFile::new("web/dist/index.html")))
-        .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
         .layer(axum::middleware::from_fn(admit_request))
         .layer(axum::Extension(Arc::new(tokio::sync::Semaphore::new(8))))
         .layer(axum::middleware::map_response(security_headers))
         .layer(axum::middleware::from_fn(observe_request))
         .with_state(app)
+}
+
+// Reject unknown devices before buffering a potentially large upload body.
+async fn upload_guard(
+    axum::extract::State(app): axum::extract::State<App>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !app.config.is_demo() {
+        if let Err(error) = auth::device(&app, request.headers()).await {
+            return error.into_response();
+        }
+    }
+    next.run(request).await
 }
 
 async fn admit_request(
@@ -233,7 +255,12 @@ async fn admit_request(
         )
             .into_response();
     };
-    match tokio::time::timeout(Duration::from_secs(30), next.run(request)).await {
+    let seconds = if request.uri().path() == "/v1/uploads" {
+        300
+    } else {
+        30
+    };
+    match tokio::time::timeout(Duration::from_secs(seconds), next.run(request)).await {
         Ok(response) => response,
         Err(_) => {
             use axum::response::IntoResponse;

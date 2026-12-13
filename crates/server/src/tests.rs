@@ -999,6 +999,26 @@ async fn exercise_reads_signals(app: &App, admin: &Session, friend: &Session, up
             .0,
         StatusCode::UNAUTHORIZED
     );
+    assert_eq!(
+        request(app, "GET", "/v1/trading", None, None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let comparison = read_json(app, "/v1/trading", admin).await;
+    assert!(comparison["items"].is_array());
+    assert_eq!(comparison["quality"], "unknown");
+    assert_eq!(
+        request(
+            app,
+            "GET",
+            &format!("/v1/trading?market_id={}", Uuid::new_v4()),
+            None,
+            Some(admin),
+            None,
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
     let research = read_json(app, "/v1/strategies?q=i123", admin).await;
     assert_eq!(research["liquidity"], "unknown");
     assert!(research["items"][0]["heatmap"]
