@@ -5,7 +5,7 @@
 --   _created_). AHDBapp reads this exact key name.
 -- - saved.ah: list of scans {realm, faction, char, ts, count, itemsCount, itemDBcount, elapsed, dataFormatVersion 6,
 --   data}, data = "key!seller/timeLeft,count,minBid,buyout,curBid&auction2...!seller2/... key2!..." (zeros left out).
--- Forever differences: no seller names in full scans (empty seller), timeLeft is the AuctionHouseTimeLeftBand + 1
+-- Forever differences: no seller names in full scans (empty seller), timeLeft is normalized to 1 through 4
 -- (1 = short, as the classic values), faction is the auction house (Alliance, Horde or Neutral).
 local _, ADB = ...
 
@@ -67,12 +67,22 @@ local function num(v) return (v and v > 0) and tostring(v) or "" end
 
 function ADB:RecordScan(e)
   local idb = itemDB(self.sv)
+  -- Infer one-based replicate times only from a full set of bands. An isolated
+  -- out-of-range value must not change the interpretation of every other row.
+  local bands = {}
+  for k = 1, e.n do
+    local band = e.allTimeLeft[k]
+    if type(band) == "number" and band >= 0 and band <= 4 and band == math.floor(band) then bands[band] = true end
+  end
+  local oneBased = not bands[0] and bands[1] and bands[2] and bands[3] and bands[4]
+  local offset = oneBased and 0 or 1
   local byKey, keys, linkKeys, recorded = {}, {}, {}, 0
+  local badTime, missingLink, badKey = 0, 0, 0
   for k = 1, e.n do
     -- A closing AH or an incomplete replicate row can omit the time band.
     -- Keep the expected count, but do not invent a valid auction from that row.
     local band = e.allTimeLeft[k]
-    local validBand = type(band) == "number" and band >= 0 and band <= 3 and band == math.floor(band)
+    local validBand = type(band) == "number" and band + offset >= 1 and band + offset <= 4 and band == math.floor(band)
     local link = e.link[k]
     local key = validBand and link and linkKeys[link]
     if validBand and link and key == nil then
@@ -88,8 +98,14 @@ function ADB:RecordScan(e)
         keys[#keys + 1] = key
       end
       list[#list + 1] = table.concat({
-        num(band + 1), num(e.count[k]), num(e.minBid[k]), num(e.buyout[k]), num(e.curBid[k])
+        num(band + offset), num(e.count[k]), num(e.minBid[k]), num(e.buyout[k]), num(e.curBid[k])
       }, ",")
+    elseif not validBand then
+      badTime = badTime + 1
+    elseif not link then
+      missingLink = missingLink + 1
+    else
+      badKey = badKey + 1
     end
   end
   local parts = {}
@@ -103,7 +119,7 @@ function ADB:RecordScan(e)
     realm = playerRealm
   end
   if not realm or realm == "" then
-    self:Print("Realm unavailable. This scan is local only. Check the realm before you scan again.")
+    self:Print("Realm unavailable. Upload requires a previously identified account on this market.")
   end
   ah[#ah + 1] = {
     realm = realm or "",
@@ -112,6 +128,8 @@ function ADB:RecordScan(e)
     ts = GetServerTime(),
     count = e.expectedCount or e.n,
     itemsCount = #keys,
+    captureStats = {timeBase = oneBased and 1 or 0, recorded = recorded, unreadable = (e.expectedCount or e.n) - e.n,
+                    invalidTime = badTime, missingLink = missingLink, invalidKey = badKey},
     itemDBcount = idb._count_,
     elapsed = GetTime() - self.scanStart,
     dataFormatVersion = 6,
@@ -127,6 +145,10 @@ function ADB:RecordScan(e)
   end
   self:Print("recorded %d of %d auctions for %d item keys, %d KB (keeping the last %d per auction house)", recorded, e.expectedCount or e.n,
              #keys, math.floor(#data / 1024), self.db.keepScans)
+  if recorded < (e.expectedCount or e.n) then
+    self:Print("partial scan: %d unreadable rows, %d invalid times, %d missing links, %d invalid item keys",
+      (e.expectedCount or e.n) - e.n, badTime, missingLink, badKey)
+  end
   self:Print("scan recorded in memory: use /reload to save it for the companion upload")
 end
 
@@ -134,7 +156,17 @@ end
 -- to 10s (while the AH is open). Missing links stay unresolved; never substitute a base item.
 function ADB:CompleteLinks(e, done)
   local missing = {}
-  for k = 1, e.n do if not e.link[k] then missing[#missing + 1] = k end end
+  local requested = {}
+  for k = 1, e.n do
+    if not e.link[k] then
+      missing[#missing + 1] = k
+      local id = e.item[k]
+      if id and id > 0 and not requested[id] and C_Item and C_Item.RequestLoadItemDataByID then
+        requested[id] = true
+        C_Item.RequestLoadItemDataByID(id)
+      end
+    end
+  end
   self:Debug("%d auctions without a link yet", #missing)
   local tries = 0
   local function try()

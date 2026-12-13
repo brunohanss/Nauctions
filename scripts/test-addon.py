@@ -104,6 +104,21 @@ class AddonTests(unittest.TestCase):
             assert(ADB.sv.ah[1].itemsCount == 0)
         """)
 
+    def test_replicate_time_bases_and_missing_rows(self):
+        lua = self.record_client()
+        lua.execute("""
+            local link='|cffffffff|Hitem:123:0:0:0:0:0:0:0:0:0:0:0|h[Base]|h|r'
+            for _, base in ipairs({0,1}) do
+                ADB:RecordScan({n=6,expectedCount=7,link={link,link,link,link,link},count={1,1,1,1,1,1},
+                    allTimeLeft={base,base+1,base+2,base+3,9,1},minBid={},buyout={},curBid={}})
+                local s=ADB.sv.ah[#ADB.sv.ah]
+                assert(s.data=='i123!/1,1,,,&2,1,,,&3,1,,,&4,1,,,')
+                local stats=s.captureStats
+                assert(stats.timeBase==base and stats.recorded==4 and stats.unreadable==1)
+                assert(stats.invalidTime==1 and stats.missingLink==1 and stats.invalidKey==0)
+            end
+        """)
+
     def test_missing_or_invalid_time_band_does_not_abort_recording(self):
         lua = self.record_client()
         lua.execute("""

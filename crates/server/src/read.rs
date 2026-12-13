@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{postgres::PgRow, Row};
 use std::collections::BTreeMap;
+use tokio_stream::{Stream, StreamExt};
 use uuid::Uuid;
 
 // Bound each database read, not the number of items in an auction scan.
@@ -250,52 +251,48 @@ fn item_row(r: &PgRow, market_id: Uuid, now: i64) -> Result<Item> {
 // omits the key establishes absence. Partial/unknown omissions establish nothing.
 async fn latest(a: &App, market: Uuid, q: &str, exact: Option<&str>) -> Result<Vec<Item>> {
     let now = a.config.read_now().timestamp();
-    let mut rows = Vec::new();
-    let mut after = None;
-    loop {
-        let batch =
-            latest_batch(a, market, q, exact, after.as_deref(), now, exact.is_some()).await?;
-        let done = batch.len() < ITEM_BATCH_SIZE as usize;
-        after = batch.last().map(|row| row.item_key.clone());
-        rows.extend(batch);
-        if done {
-            return Ok(rows);
-        }
+    let mut stream = latest_rows(a, market, q, exact, now, exact.is_some());
+    let mut items = Vec::new();
+    while let Some(row) = stream.next().await {
+        items.push(item_row(&row?, market, now)?);
     }
+    Ok(items)
 }
 
-async fn latest_batch(
-    a: &App,
+// Stream a single snapshot. Repeating DISTINCT ON for each page sorts the
+// complete market history once per page, even when only 30 items are displayed.
+fn latest_rows<'_app>(
+    a: &'_app App,
     market: Uuid,
     q: &str,
     exact: Option<&str>,
-    after: Option<&str>,
     now: i64,
     include_imported_history: bool,
-) -> Result<Vec<Item>> {
-    // AHDB history combines variants by base ID. It is not an auction snapshot.
-    let rs=sqlx::query(r#"
+) -> impl Stream<Item = std::result::Result<PgRow, sqlx::Error>> + Unpin + '_app {
+    sqlx::query(r#"
       WITH complete AS (
-        SELECT * FROM scans WHERE market_id=$1 AND source_time<=to_timestamp($5) AND quality='complete' AND ((source_kind='demo') = $7)
+        SELECT id,source_time,received_at FROM scans WHERE market_id=$1 AND source_time<=to_timestamp($4)
+          AND quality='complete' AND ((source_kind='demo') = $5)
         ORDER BY source_time DESC,received_at DESC,id DESC LIMIT 1
       ), latest AS (
-        SELECT DISTINCT ON(o.item_key) o.*,s.source_time,s.received_at,s.id,s.source_kind,s.quality
-        FROM item_observations o JOIN scans s ON s.id=o.scan_id JOIN items i ON i.item_key=o.item_key
-        WHERE s.market_id=$1 AND ((s.source_kind='demo') = $7) AND s.source_time<=to_timestamp($5) AND ($3::text IS NULL OR i.item_key=$3) AND ($6::text IS NULL OR o.item_key>$6)
-          AND ($8 OR s.source_kind IN ('full_scan', 'demo'))
-          AND (strpos(lower(i.name),lower($2))>0 OR strpos(lower(i.item_key),lower($2))>0)
+        SELECT DISTINCT ON(o.item_key) o.item_key,s.source_time,s.received_at,s.id
+        FROM item_observations o JOIN scans s ON s.id=o.scan_id
+        WHERE s.market_id=$1 AND ((s.source_kind='demo') = $5) AND s.source_time<=to_timestamp($4)
+          AND ($3::text IS NULL OR o.item_key=$3) AND ($6 OR s.source_kind IN ('full_scan', 'demo'))
         ORDER BY o.item_key,s.source_time DESC,s.received_at DESC,s.id DESC
       ), chosen AS (
-        SELECT l.item_key,i.name,i.base_item_id,i.metadata,l.min_buyout,l.median_buyout,l.total_units,l.listing_count,
-          CASE WHEN (c.source_time,c.received_at,c.id)>(l.source_time,l.received_at,l.id) THEN c.id ELSE l.id END AS chosen_id,
-          coalesce((c.source_time,c.received_at,c.id)>(l.source_time,l.received_at,l.id),false) AS absent
-        FROM latest l JOIN items i ON i.item_key=l.item_key LEFT JOIN complete c ON true
-        ORDER BY l.item_key LIMIT $4
-      ) SELECT c.*,s.id,s.source_time,s.received_at,s.source_kind,s.quality,
+        SELECT l.item_key,l.id AS observed_id,
+          CASE WHEN (c.source_time,c.received_at,c.id)>(l.source_time,l.received_at,l.id) THEN c.id ELSE l.id END AS chosen_id
+        FROM latest l LEFT JOIN complete c ON true
+      ) SELECT i.item_key,i.name,i.base_item_id,i.metadata,o.min_buyout,o.median_buyout,o.total_units,o.listing_count,
+        s.id,s.source_time,s.received_at,s.source_kind,s.quality,c.chosen_id<>c.observed_id AS absent,
         (SELECT count(DISTINCT device_id) FROM scan_sources WHERE scan_id=s.id) AS source_count
-      FROM chosen c JOIN scans s ON s.id=c.chosen_id ORDER BY c.item_key
-    "#).bind(market).bind(q).bind(exact).bind(ITEM_BATCH_SIZE).bind(now as f64).bind(after).bind(a.config.is_demo()).bind(include_imported_history).fetch_all(&a.db).await?;
-    rs.iter().map(|r| item_row(r, market, now)).collect()
+      FROM chosen c JOIN scans s ON s.id=c.chosen_id JOIN items i ON i.item_key=c.item_key
+      JOIN item_observations o ON o.scan_id=c.observed_id AND o.item_key=c.item_key
+      WHERE $2='' OR strpos(lower(i.name),lower($2))>0 OR strpos(lower(i.item_key),lower($2))>0
+      ORDER BY c.item_key
+    "#).bind(market).bind(q.to_owned()).bind(exact.map(str::to_owned)).bind(now as f64)
+       .bind(a.config.is_demo()).bind(include_imported_history).fetch(&a.db)
 }
 
 async fn baselines(
@@ -546,26 +543,39 @@ async fn listing(a: App, h: HeaderMap, f: Filters, opportunity: bool) -> Result<
             f.sort.as_deref(),
             Some("score" | "discount" | "reference_profit")
         );
-    let mut after = None;
+    let has_history: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM scans WHERE market_id=$1
+        AND quality='complete' AND ((source_kind='demo')=$2)
+        AND source_time>=to_timestamp($3)-interval '9 days' AND source_time<to_timestamp($3))",
+    )
+    .bind(market)
+    .bind(a.config.is_demo())
+    .bind(now as f64)
+    .fetch_one(&a.db)
+    .await?;
     let mut selected = Vec::new();
     let mut total_count = 0;
+    let mut stream = latest_rows(
+        &a,
+        market,
+        f.q.as_deref().unwrap_or(""),
+        None,
+        now,
+        watched.is_some(),
+    );
     loop {
-        let mut rows = latest_batch(
-            &a,
-            market,
-            f.q.as_deref().unwrap_or(""),
-            None,
-            after.as_deref(),
-            now,
-            watched.is_some(),
-        )
-        .await?;
+        let mut rows = Vec::with_capacity(ITEM_BATCH_SIZE as usize);
+        while rows.len() < ITEM_BATCH_SIZE as usize {
+            let Some(row) = stream.next().await else {
+                break;
+            };
+            rows.push(item_row(&row?, market, now)?);
+        }
         let done = rows.len() < ITEM_BATCH_SIZE as usize;
-        after = rows.last().map(|row| row.item_key.clone());
         if let Some(watched) = &watched {
             rows.retain(|row| watched.contains(&row.item_key));
         }
-        if needs_history_for_ranking {
+        if needs_history_for_ranking && has_history {
             let keys = rows.iter().map(|r| r.item_key.clone()).collect::<Vec<_>>();
             let mut bs = baselines(&a, market, &keys, now).await?;
             for row in &mut rows {
@@ -647,7 +657,7 @@ async fn listing(a: App, h: HeaderMap, f: Filters, opportunity: bool) -> Result<
         .skip(offset)
         .take(limit)
         .collect::<Vec<_>>();
-    if !needs_history_for_ranking {
+    if !needs_history_for_ranking && has_history {
         let keys = rows.iter().map(|r| r.item_key.clone()).collect::<Vec<_>>();
         let mut bs = baselines(&a, market, &keys, now).await?;
         for row in &mut rows {
