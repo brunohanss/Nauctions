@@ -114,10 +114,7 @@ function ADB:RecordScan(e)
   local ah = self.sv.ah or {}
   self.sv.ah = ah
   local realm = GetRealmName()
-  if (not realm or realm == "") and UnitFullName then
-    local _, playerRealm = UnitFullName("player")
-    realm = playerRealm
-  end
+  -- The second UnitFullName result can be a surname on this client.
   if not realm or realm == "" then
     self:Print("Realm unavailable. Upload requires a previously identified account on this market.")
   end

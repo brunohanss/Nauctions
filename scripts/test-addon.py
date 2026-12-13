@@ -81,13 +81,13 @@ class AddonTests(unittest.TestCase):
           assert(ADB.sv.ah == nil)
         """)
 
-    def test_record_realm_fallback(self):
+    def test_player_surname_is_never_used_as_a_realm(self):
         lua = self.record_client()
         lua.execute("""
             function GetRealmName() return '' end
             function UnitFullName(unit) assert(unit=='player') return 'Player', 'Fallback' end
             ADB:RecordScan({n=0})
-            assert(ADB.sv.ah[1].realm=='Fallback')
+            assert(ADB.sv.ah[1].realm=='')
             UnitFullName=nil
             ADB:RecordScan({n=0})
             assert(ADB.sv.ah[2].realm=='')

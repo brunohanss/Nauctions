@@ -455,8 +455,22 @@ fn decode(
             if get(t, "dataFormatVersion")?.uint()? != 6 {
                 return bad("unsupported full scan format (expected 6)");
             }
+            // The .8 addon used the second player-name component when the
+            // realm was blank. Treat only that exact artifact as missing.
+            let reported = get(t, "realm")?.string()?;
+            let surname = known_source
+                && !local_only
+                && t.contains_key("captureStats")
+                && t.get("char")
+                    .and_then(|v| v.string().ok())
+                    .and_then(|name| name.split_once(' '))
+                    .is_some_and(|(first, last)| !first.is_empty() && last == reported);
             let market = Market {
-                realm: get(t, "realm")?.string()?.into(),
+                realm: if surname {
+                    String::new()
+                } else {
+                    reported.into()
+                },
                 house: get(t, "faction")?.string()?.into(),
             };
             if known_source && market.realm.is_empty() {

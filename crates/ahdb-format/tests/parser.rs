@@ -239,3 +239,35 @@ fn known_source_retains_history_without_creating_item_zero() {
     assert!(parsed.scans[0].market.realm.is_empty());
     assert_eq!(parsed.history.len(), 2);
 }
+
+#[test]
+fn surname_is_missing_only_for_identified_sources_with_affected_scan_data() {
+    let save = std::str::from_utf8(SAMPLE)
+        .unwrap()
+        .replace("Synthetic Realm", "Sample")
+        .replace("REMOVED", "Synthetic Sample");
+    assert_eq!(
+        parse_known_source(save.as_bytes()).unwrap().scans[0]
+            .market
+            .realm,
+        "Sample"
+    );
+    let affected = save.replace("char=", "captureStats={}, char=");
+    assert_eq!(
+        parse(affected.as_bytes()).unwrap().scans[0].market.realm,
+        "Sample"
+    );
+    assert_eq!(
+        parse_known_source(affected.as_bytes()).unwrap().scans[0]
+            .market
+            .realm,
+        ""
+    );
+    let other = affected.replace("Synthetic Sample", "Synthetic Name");
+    assert_eq!(
+        parse_known_source(other.as_bytes()).unwrap().scans[0]
+            .market
+            .realm,
+        "Sample"
+    );
+}
